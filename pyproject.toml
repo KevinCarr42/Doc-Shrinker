@@ -1,0 +1,9 @@
+[project]
+name = "doc-shrinker"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.14"
+dependencies = [
+    "pillow>=12.2.0",
+    "python-docx>=1.2.0",
+]
