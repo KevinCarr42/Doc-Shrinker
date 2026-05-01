@@ -1,33 +1,195 @@
 import io
+import hashlib
+import re
+import zipfile
 from pathlib import Path
 from docx import Document
 from PIL import Image
 
 
-def compress_docx_images(file_path, quality=80, max_width=1000):
+def compress_docx_images(file_path, quality=80, max_width=1000, target_bytes=None, min_compress_width=800, min_byte_size=50_000):
     p = Path(file_path)
-    doc = Document(p)
-    
-    for part in doc.part.package.parts:
-        if "media" in part.partname and any(ext in part.partname for ext in [".jpg", ".png", ".jpeg"]):
-            img = Image.open(io.BytesIO(part.blob))
-            
-            if img.width > max_width:
-                height = int((max_width / img.width) * img.height)
-                img = img.resize((max_width, height), Image.Resampling.LANCZOS)
-            
-            output = io.BytesIO()
-            img.convert("RGB").save(output, format="JPEG", quality=quality, optimize=True)
-            
-            part._blob = output.getvalue()
-    
     output_path = p.with_stem(f"{p.stem}_compressed")
-    doc.save(output_path)
+    
+    attempts = [(quality, max_width, False)]
+    if target_bytes is not None:
+        # (quality, max_width, force_jpeg). Force-JPEG passes give up the line-art
+        # heuristic — needed when chart-heavy docs hit a PNG-quality floor.
+        attempts = [
+            (quality, max_width, False),
+            (75, 1000, False),
+            (75, 1000, True),
+            (65, 900, True),
+            (55, 800, True),
+            (45, 700, True),
+        ]
+    
+    min_widths_per_part = _scan_image_min_widths(p)
+    
+    for q, mw, force_jpeg in attempts:
+        doc = Document(p)
+        
+        for part in doc.part.package.parts:
+            if "media" in part.partname and any(ext in part.partname for ext in [".jpg", ".png", ".jpeg"]):
+                ext = Path(str(part.partname)).suffix.lower()
+                # Cropped images (a:srcRect) need extra source pixels so the visible
+                # region isn't upscaled by Word at render time. Never resize below that.
+                effective_mw = max(mw, min_widths_per_part.get(str(part.partname), 0))
+                new_blob = _shrink_image_blob(part.blob, ext, q, effective_mw, min_compress_width, min_byte_size, force_jpeg)
+                if new_blob is not None:
+                    part._blob = new_blob
+        
+        doc.save(output_path)
+        _dedupe_media_in_docx(output_path)
+        
+        if target_bytes is None or output_path.stat().st_size <= target_bytes:
+            return output_path
+    
     return output_path
+
+
+def _scan_image_min_widths(docx_path):
+    # Walk every drawing in document.xml + header*.xml + footer*.xml and compute the
+    # minimum source-pixel width each image part needs to render its visible (post-crop)
+    # area at its display size without Word upscaling.
+    drawing_re = re.compile(r"<w:drawing>.*?</w:drawing>", re.DOTALL)
+    extent_re = re.compile(r'<wp:extent\s+cx="(\d+)"\s+cy="(\d+)"')
+    src_rect_re = re.compile(r"<a:srcRect\s+([^/]*)/>")
+    rid_re = re.compile(r'r:embed="(rId\d+)"')
+    attr_re = re.compile(r'(\w)="(\d+)"')
+    
+    min_widths = {}
+    z = zipfile.ZipFile(docx_path, "r")
+    
+    xml_targets = [n for n in z.namelist() if n.startswith("word/") and n.endswith(".xml") and ("document" in n or "header" in n or "footer" in n)]
+    
+    for xml_name in xml_targets:
+        body = z.read(xml_name).decode("utf-8", errors="ignore")
+        rels_name = xml_name.rsplit("/", 1)[0] + "/_rels/" + xml_name.rsplit("/", 1)[1] + ".rels"
+        if rels_name not in z.namelist():
+            continue
+        rels_xml = z.read(rels_name).decode("utf-8", errors="ignore")
+        rid_to_target = {m.group(1): m.group(2) for m in re.finditer(r'Id="(rId\d+)"[^>]*Target="(media/[^"]+)"', rels_xml)}
+        
+        for m in drawing_re.finditer(body):
+            block = m.group(0)
+            rid_match = rid_re.search(block)
+            ext_match = extent_re.search(block)
+            if not rid_match or not ext_match:
+                continue
+            target = rid_to_target.get(rid_match.group(1))
+            if not target:
+                continue
+            
+            display_px = int(ext_match.group(1)) / 9525
+            visible_fraction_w = 1.0
+            src_match = src_rect_re.search(block)
+            if src_match:
+                attrs = dict(attr_re.findall(src_match.group(1)))
+                left = int(attrs.get("l", 0)) / 100000
+                right = int(attrs.get("r", 0)) / 100000
+                visible_fraction_w = max(1 - left - right, 0.01)
+            
+            required_w = int(display_px / visible_fraction_w) + 1
+            part_name = "/word/" + target
+            if required_w > min_widths.get(part_name, 0):
+                min_widths[part_name] = required_w
+    
+    z.close()
+    return min_widths
+
+
+def _shrink_image_blob(blob, ext, quality, max_width, min_compress_width, min_byte_size, force_jpeg=False):
+    if len(blob) < min_byte_size:
+        return None
+    
+    img = Image.open(io.BytesIO(blob))
+    
+    if img.width <= min_compress_width:
+        return None
+    
+    if img.width > max_width:
+        height = int((max_width / img.width) * img.height)
+        img = img.resize((max_width, height), Image.Resampling.LANCZOS)
+    
+    keep_png = (not force_jpeg) and ext == ".png" and _is_line_art(img)
+    
+    output = io.BytesIO()
+    if keep_png:
+        save_img = img if img.mode in ("RGBA", "LA", "P") else img.convert("P", palette=Image.Palette.ADAPTIVE, colors=256)
+        save_img.save(output, format="PNG", optimize=True)
+    else:
+        # JPEG has no alpha channel; flatten onto white so transparent regions
+        # don't default to black (causes dark halos around plot edges)
+        if img.mode in ("RGBA", "LA"):
+            background = Image.new("RGB", img.size, "white")
+            background.paste(img, mask=img.split()[-1])
+            img = background
+        img.convert("RGB").save(output, format="JPEG", quality=quality, optimize=True)
+    
+    new_blob = output.getvalue()
+    if len(new_blob) >= len(blob):
+        return None
+    return new_blob
+
+
+def _is_line_art(img):
+    # Charts, plots, icons have few unique colors; photos blow past 4k easily.
+    # getcolors returns None when the image exceeds the threshold.
+    sample = img.copy()
+    sample.thumbnail((200, 200))
+    if sample.mode not in ("RGB", "RGBA", "L", "P"):
+        sample = sample.convert("RGB")
+    return sample.getcolors(maxcolors=4096) is not None
+
+
+def _dedupe_media_in_docx(docx_path):
+    z_in = zipfile.ZipFile(docx_path, "r")
+    items = {info.filename: z_in.read(info.filename) for info in z_in.infolist()}
+    z_in.close()
+    
+    canonical = {}
+    seen = {}
+    for name, blob in items.items():
+        if not name.startswith("word/media/"):
+            continue
+        digest = hashlib.sha1(blob).hexdigest()
+        if digest in seen:
+            canonical[name] = seen[digest]
+        else:
+            seen[digest] = name
+    
+    if not canonical:
+        return
+    
+    # Rewrite every .rels Target that points at a duplicate so it points at the canonical part
+    for name in list(items.keys()):
+        if not name.endswith(".rels"):
+            continue
+        content = items[name].decode("utf-8")
+        for old, new in canonical.items():
+            content = content.replace(f'Target="{old[len("word/"):]}"', f'Target="{new[len("word/"):]}"')
+        items[name] = content.encode("utf-8")
+    
+    # Drop Override entries for parts we're about to delete (avoids "missing part" errors in Word)
+    if "[Content_Types].xml" in items:
+        ct = items["[Content_Types].xml"].decode("utf-8")
+        for old in canonical:
+            ct = re.sub(rf'<Override[^>]*PartName="/{re.escape(old)}"[^>]*/>', "", ct)
+        items["[Content_Types].xml"] = ct.encode("utf-8")
+    
+    for old in canonical:
+        items.pop(old, None)
+    
+    z_out = zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9)
+    for name, blob in items.items():
+        z_out.writestr(name, blob)
+    z_out.close()
 
 
 if __name__ == '__main__':
     root = Path("../data/example_large_docs/")
-    filename = "RES2025-063 MAR French.docx"
+    # filename = "RES2025-063 MAR French.docx"  # 42 MB -> compresses to 9 MB (looks pretty good at first glance)
+    filename = "RES2025-059 NCR English.docx"  # 2020 MB (not a typo)
     file_path = root / filename
-    compress_docx_images(file_path)
+    compress_docx_images(file_path, target_bytes=10 * 1024 * 1024)
