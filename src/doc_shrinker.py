@@ -6,6 +6,10 @@ from pathlib import Path
 from docx import Document
 from PIL import Image
 
+# Some docs legitimately contain >100 megapixel TIFFs/scans. Disable PIL's
+# decompression-bomb refusal since these are trusted local files.
+Image.MAX_IMAGE_PIXELS = None
+
 
 def compress_docx_images(file_path, quality=80, max_width=1000, target_bytes=None, min_compress_width=800, min_byte_size=50_000):
     p = Path(file_path)
@@ -40,7 +44,7 @@ def compress_docx_images(file_path, quality=80, max_width=1000, target_bytes=Non
         compressed_count = 0
         skipped_count = 0
         for part in doc.part.package.parts:
-            if "media" in part.partname and any(ext in part.partname for ext in [".jpg", ".png", ".jpeg"]):
+            if "media" in part.partname and any(ext in part.partname for ext in [".jpg", ".png", ".jpeg", ".tif", ".tiff"]):
                 ext = Path(str(part.partname)).suffix.lower()
                 # Cropped images (a:srcRect) need extra source pixels so the visible
                 # region isn't upscaled by Word at render time. Never resize below that.
@@ -54,6 +58,7 @@ def compress_docx_images(file_path, quality=80, max_width=1000, target_bytes=Non
         print(f"[shrinker]   compressed {compressed_count} images, skipped {skipped_count} (already small or no win)")
         
         doc.save(output_path)
+        _normalize_media_extensions(output_path)
         _dedupe_media_in_docx(output_path)
         
         out_mb = output_path.stat().st_size / 1024 / 1024
@@ -131,7 +136,7 @@ def _shrink_image_blob(blob, ext, quality, max_width, min_compress_width, min_by
         height = int((max_width / img.width) * img.height)
         img = img.resize((max_width, height), Image.Resampling.LANCZOS)
     
-    keep_png = (not force_jpeg) and ext == ".png" and _is_line_art(img)
+    keep_png = (not force_jpeg) and ext in (".png", ".tif", ".tiff") and _is_line_art(img)
     
     output = io.BytesIO()
     if keep_png:
@@ -208,10 +213,99 @@ def _dedupe_media_in_docx(docx_path):
     z_out.close()
 
 
+def _sniff_image_format(blob):
+    if blob[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if blob[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if blob[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tif"
+    if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return "webp"
+    if blob[:2] == b"BM":
+        return "bmp"
+    return None
+
+
+def _normalize_media_extensions(docx_path):
+    # Re-encoding can leave bytes whose format no longer matches the part's filename
+    # (e.g. JPEG bytes inside `image13.tiff`). Word handles this loosely but downstream
+    # tools and Word's "Save as Picture" misbehave. Rename parts so extension matches content.
+    z_in = zipfile.ZipFile(docx_path, "r")
+    items = {info.filename: z_in.read(info.filename) for info in z_in.infolist()}
+    z_in.close()
+    
+    rename_map = {}
+    in_use = set(items.keys())
+    aliases = {"jpeg": "jpg", "jfif": "jpg", "tiff": "tif"}
+    
+    for name, blob in items.items():
+        if not name.startswith("word/media/"):
+            continue
+        actual = _sniff_image_format(blob)
+        if not actual:
+            continue
+        current = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if aliases.get(current, current) == actual:
+            continue
+        stem = name.rsplit(".", 1)[0]
+        candidate = f"{stem}.{actual}"
+        suffix = 1
+        while candidate in in_use and candidate != name:
+            candidate = f"{stem}_{suffix}.{actual}"
+            suffix += 1
+        rename_map[name] = candidate
+        in_use.add(candidate)
+    
+    if not rename_map:
+        return
+    
+    print(f"[shrinker]   renamed {len(rename_map)} part(s) so extension matches re-encoded content")
+    
+    for old, new in rename_map.items():
+        items[new] = items.pop(old)
+    
+    for name in list(items.keys()):
+        if not name.endswith(".rels"):
+            continue
+        content = items[name].decode("utf-8")
+        for old, new in rename_map.items():
+            old_target = old[len("word/"):]
+            new_target = new[len("word/"):]
+            content = content.replace(f'Target="{old_target}"', f'Target="{new_target}"')
+        items[name] = content.encode("utf-8")
+    
+    if "[Content_Types].xml" in items:
+        ct = items["[Content_Types].xml"].decode("utf-8")
+        content_type_for = {
+            "jpg": "image/jpeg",
+            "png": "image/png",
+            "gif": "image/gif",
+            "tif": "image/tiff",
+            "webp": "image/webp",
+            "bmp": "image/bmp",
+        }
+        new_exts = {new.rsplit(".", 1)[-1].lower() for new in rename_map.values()}
+        for ext in new_exts:
+            if f'Extension="{ext}"' in ct or ext not in content_type_for:
+                continue
+            ct = ct.replace("</Types>", f'<Default Extension="{ext}" ContentType="{content_type_for[ext]}"/></Types>')
+        for old, new in rename_map.items():
+            ct = ct.replace(f'PartName="/{old}"', f'PartName="/{new}"')
+        items["[Content_Types].xml"] = ct.encode("utf-8")
+    
+    z_out = zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9)
+    for name, blob in items.items():
+        z_out.writestr(name, blob)
+    z_out.close()
+
+
 if __name__ == '__main__':
     root = Path("../data/example_large_docs/")
     # filename = "RES2025-063 MAR French.docx"  # 42 MB -> compresses to 9 MB (looks pretty good at first glance)
-    filename = "RES2025-059 NCR English.docx"  # 2020 MB (not a typo) -> does not compress properly (surprise!)
+    filename = "RES2025-059 NCR English.docx"  # 2020 MB (not a typo) -> 8 MB after adding tiff support (wow)
     # filename = "RES2024-076 GLF French.docx"  # 18 MB -> compresses to 9 MB (looks pretty good at first glance)
     file_path = root / filename
     compress_docx_images(file_path, target_bytes=10 * 1024 * 1024)
