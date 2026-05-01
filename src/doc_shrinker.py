@@ -11,6 +11,10 @@ def compress_docx_images(file_path, quality=80, max_width=1000, target_bytes=Non
     p = Path(file_path)
     output_path = p.with_stem(f"{p.stem}_compressed")
     
+    input_mb = p.stat().st_size / 1024 / 1024
+    target_str = f"{target_bytes / 1024 / 1024:.1f} MB" if target_bytes else "no target"
+    print(f"[shrinker] input: {p.name} ({input_mb:.2f} MB) | target: {target_str}")
+    
     attempts = [(quality, max_width, False)]
     if target_bytes is not None:
         # (quality, max_width, force_jpeg). Force-JPEG passes give up the line-art
@@ -25,10 +29,16 @@ def compress_docx_images(file_path, quality=80, max_width=1000, target_bytes=Non
         ]
     
     min_widths_per_part = _scan_image_min_widths(p)
+    cropped_count = sum(1 for w in min_widths_per_part.values() if w > max_width)
+    print(f"[shrinker] scanned {len(min_widths_per_part)} image refs; {cropped_count} need extra source width to render crops sharply")
     
-    for q, mw, force_jpeg in attempts:
+    for attempt_idx, (q, mw, force_jpeg) in enumerate(attempts, start=1):
+        fmt_label = "JPEG-only" if force_jpeg else "smart-format"
+        print(f"[shrinker] attempt {attempt_idx}/{len(attempts)}: quality={q}, max_width={mw}, {fmt_label}")
         doc = Document(p)
         
+        compressed_count = 0
+        skipped_count = 0
         for part in doc.part.package.parts:
             if "media" in part.partname and any(ext in part.partname for ext in [".jpg", ".png", ".jpeg"]):
                 ext = Path(str(part.partname)).suffix.lower()
@@ -38,13 +48,22 @@ def compress_docx_images(file_path, quality=80, max_width=1000, target_bytes=Non
                 new_blob = _shrink_image_blob(part.blob, ext, q, effective_mw, min_compress_width, min_byte_size, force_jpeg)
                 if new_blob is not None:
                     part._blob = new_blob
+                    compressed_count += 1
+                else:
+                    skipped_count += 1
+        print(f"[shrinker]   compressed {compressed_count} images, skipped {skipped_count} (already small or no win)")
         
         doc.save(output_path)
         _dedupe_media_in_docx(output_path)
         
+        out_mb = output_path.stat().st_size / 1024 / 1024
         if target_bytes is None or output_path.stat().st_size <= target_bytes:
+            print(f"[shrinker] done: {out_mb:.2f} MB -> {output_path.name}")
             return output_path
+        print(f"[shrinker]   result: {out_mb:.2f} MB, still over target ({target_str}); retrying with more aggressive settings")
     
+    out_mb = output_path.stat().st_size / 1024 / 1024
+    print(f"[shrinker] exhausted ladder; best result: {out_mb:.2f} MB -> {output_path.name}")
     return output_path
 
 
@@ -162,6 +181,8 @@ def _dedupe_media_in_docx(docx_path):
     if not canonical:
         return
     
+    print(f"[shrinker]   deduped {len(canonical)} duplicate image part(s)")
+    
     # Rewrite every .rels Target that points at a duplicate so it points at the canonical part
     for name in list(items.keys()):
         if not name.endswith(".rels"):
@@ -190,6 +211,7 @@ def _dedupe_media_in_docx(docx_path):
 if __name__ == '__main__':
     root = Path("../data/example_large_docs/")
     # filename = "RES2025-063 MAR French.docx"  # 42 MB -> compresses to 9 MB (looks pretty good at first glance)
-    filename = "RES2025-059 NCR English.docx"  # 2020 MB (not a typo)
+    filename = "RES2025-059 NCR English.docx"  # 2020 MB (not a typo) -> does not compress properly (surprise!)
+    # filename = "RES2024-076 GLF French.docx"  # 18 MB -> compresses to 9 MB (looks pretty good at first glance)
     file_path = root / filename
     compress_docx_images(file_path, target_bytes=10 * 1024 * 1024)
